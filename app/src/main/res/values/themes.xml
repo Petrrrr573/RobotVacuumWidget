@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AquiloWidget" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF08080A</item>
+        <item name="android:colorBackground">#FF08080A</item>
+    </style>
+</resources>
