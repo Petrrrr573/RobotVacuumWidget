@@ -142,6 +142,6 @@ class GitHubUpdater(
     }
 
     companion object {
-        const val DEFAULT_REPO_SLUG = "Petrrrrr573/RobotVacuumWidget"
+        const val DEFAULT_REPO_SLUG = "Petrrrr573/RobotVacuumWidget"
     }
 }
