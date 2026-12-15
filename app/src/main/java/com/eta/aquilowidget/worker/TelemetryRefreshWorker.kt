@@ -11,6 +11,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.eta.aquilowidget.cloud.AquiloCloudClient
 import com.eta.aquilowidget.data.CredentialStore
+import com.eta.aquilowidget.data.TelemetrySyncHelper
 import com.eta.aquilowidget.widget.VacuumGlanceWidget
 import java.util.concurrent.TimeUnit
 
@@ -28,22 +29,14 @@ class TelemetryRefreshWorker(
             val snapshot = client.fetchTelemetry(
                 session = session,
                 timeoutMs = AquiloCloudClient.DEFAULT_TELEMETRY_TIMEOUT_MS,
+                includeExtended = true,
             )
-            store.updateTelemetry(
-                status = snapshot.status,
-                quantity = snapshot.quantity,
-                chargeState = snapshot.chargeState,
-                currentMapId = snapshot.currentMapId,
-                cleaningAreaTenths = snapshot.cleaningAreaTenths,
-                cleaningTimeMinutes = snapshot.cleaningTimeMinutes,
-                wind = snapshot.wind,
-                water = snapshot.water,
-                tankState = snapshot.tankState,
-                clothState = snapshot.clothState,
+            TelemetrySyncHelper.applySnapshot(
+                store = store,
+                snap = snapshot,
                 feedbackMessage = "",
                 isRefreshing = false,
                 lastErrorDetail = "",
-                touchTimestamp = snapshot.receivedAny,
             )
             VacuumGlanceWidget.syncAndUpdateAll(applicationContext)
             Result.success()
