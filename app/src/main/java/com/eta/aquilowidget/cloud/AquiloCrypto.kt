@@ -147,6 +147,219 @@ object AquiloCrypto {
         sb.append('"')
     }
 
+    /**
+     * Derives the AES-128 key for decrypting cloud-stored 3irobotix map files:
+     * 1. subKey = (macWithoutColonsLower + productId)[0..15]
+     * 2. keyB64 = Base64(AES-128-ECB(subKey, "$sn+$productId+$sn"))
+     * 3. mapKey = md5Hex(keyB64)[8..23]
+     */
+    fun mapAesKey(sn: String, mac: String, productId: String): ByteArray {
+        val cleanMac = mac.replace(":", "").replace("-", "").lowercase()
+        val subKeyStr = (cleanMac + productId).padEnd(16, '0').substring(0, 16)
+        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(subKeyStr.toByteArray(Charsets.UTF_8), "AES"))
+        val plain = "$sn+$productId+$sn".toByteArray(Charsets.UTF_8)
+        val encrypted = cipher.doFinal(plain)
+        val b64 = Base64.getEncoder().encodeToString(encrypted)
+        return md5Hex(b64).substring(8, 24).toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Decrypts a Base64-encoded AES-128-ECB map file downloaded from AWS/OSS storage,
+     * converts the hex string to raw bytes, and inflates zlib if compressed.
+     */
+    fun decryptMap(sn: String, mac: String, productId: String, rawBytes: ByteArray): ByteArray {
+        val trimmed = String(rawBytes, Charsets.UTF_8).trim()
+        val key = mapAesKey(sn, mac, productId)
+        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
+        val decoded = Base64.getDecoder().decode(trimmed)
+        val decryptedStr = String(cipher.doFinal(decoded), Charsets.UTF_8).trim()
+        val hexBytes = hexToBytes(decryptedStr)
+        return try {
+            inflateZlib(hexBytes)
+        } catch (_: Exception) {
+            hexBytes
+        }
+    }
+
+    /**
+     * Decompresses one or more concatenated QuickLZ level-1 frames (used by MQTT `upload_by_mapid`
+     * binary map replies). Returns the input unchanged if it is not a valid QuickLZ stream.
+     */
+    fun decompressQuickLz(source: ByteArray): ByteArray {
+        if (source.size < 9) return source
+        val out = java.io.ByteArrayOutputStream()
+        var offset = 0
+        var frames = 0
+        while (offset < source.size) {
+            val header = source[offset].toInt() and 0xFF
+            val isLongHeader = (header and 0x02) != 0
+            val headerLen = if (isLongHeader) 9 else 3
+            if (offset + headerLen > source.size) {
+                return if (frames > 0) out.toByteArray() else source
+            }
+            val sizeCompressed: Int
+            val sizeDecompressed: Int
+            if (isLongHeader) {
+                sizeCompressed = readLeInt32(source, offset + 1)
+                sizeDecompressed = readLeInt32(source, offset + 5)
+            } else {
+                sizeCompressed = source[offset + 1].toInt() and 0xFF
+                sizeDecompressed = source[offset + 2].toInt() and 0xFF
+            }
+            if (sizeCompressed <= headerLen ||
+                offset + sizeCompressed > source.size ||
+                sizeDecompressed <= 0 ||
+                sizeDecompressed > 16 * 1024 * 1024
+            ) {
+                return if (frames > 0) out.toByteArray() else source
+            }
+            val isCompressed = (header and 0x01) != 0
+            if (!isCompressed) {
+                val copyLen = sizeDecompressed.coerceAtMost(source.size - offset - headerLen)
+                out.write(source, offset + headerLen, copyLen)
+            } else {
+                val frameOut = decompressQuickLzLevel1Frame(
+                    source = source,
+                    srcStart = offset + headerLen,
+                    srcEnd = offset + sizeCompressed,
+                    destSize = sizeDecompressed,
+                )
+                out.write(frameOut)
+            }
+            offset += sizeCompressed
+            frames++
+        }
+        return out.toByteArray()
+    }
+
+    private fun decompressQuickLzLevel1Frame(
+        source: ByteArray,
+        srcStart: Int,
+        srcEnd: Int,
+        destSize: Int,
+    ): ByteArray {
+        val dst = ByteArray(destSize)
+        var src = srcStart
+        var dstPos = 0
+        var cwordVal = 1L
+        val hashTable = IntArray(4096)
+        var lastHashed = -1
+        val lastMatchStart = destSize - 6 - 4 - 1
+
+        while (dstPos < destSize && src < srcEnd) {
+            if (cwordVal == 1L) {
+                if (src + 4 > srcEnd) break
+                cwordVal = (readLeInt32(source, src).toLong() and 0xFFFFFFFFL)
+                src += 4
+            }
+            val fetch = if (src + 3 <= srcEnd) {
+                (source[src].toInt() and 0xFF) or
+                    ((source[src + 1].toInt() and 0xFF) shl 8) or
+                    ((source[src + 2].toInt() and 0xFF) shl 16)
+            } else if (src < srcEnd) {
+                source[src].toInt() and 0xFF
+            } else {
+                0
+            }
+
+            if ((cwordVal and 1L) == 1L) {
+                cwordVal = cwordVal ushr 1
+                val hash = (fetch ushr 4) and 0xFFF
+                val offset = hashTable[hash]
+                val matchLen: Int
+                if ((fetch and 0x0F) != 0) {
+                    matchLen = (fetch and 0x0F) + 2
+                    src += 2
+                } else {
+                    if (src + 2 >= srcEnd) break
+                    matchLen = source[src + 2].toInt() and 0xFF
+                    src += 3
+                }
+                if (matchLen <= 0 || offset < 0 || offset >= dstPos) break
+                for (i in 0 until matchLen) {
+                    if (dstPos >= destSize) break
+                    dst[dstPos] = dst[offset + i]
+                    dstPos++
+                }
+                while (lastHashed < dstPos - matchLen && lastHashed + 3 < destSize) {
+                    lastHashed++
+                    val v = (dst[lastHashed].toInt() and 0xFF) or
+                        ((dst[lastHashed + 1].toInt() and 0xFF) shl 8) or
+                        ((dst[lastHashed + 2].toInt() and 0xFF) shl 16)
+                    val h = ((v ushr 12) xor v) and 0xFFF
+                    hashTable[h] = lastHashed
+                }
+                lastHashed = dstPos - 1
+            } else {
+                if (dstPos <= lastMatchStart) {
+                    dst[dstPos++] = source[src++]
+                    cwordVal = cwordVal ushr 1
+                    while (lastHashed < dstPos - 3 && lastHashed + 3 < destSize) {
+                        lastHashed++
+                        val v = (dst[lastHashed].toInt() and 0xFF) or
+                            ((dst[lastHashed + 1].toInt() and 0xFF) shl 8) or
+                            ((dst[lastHashed + 2].toInt() and 0xFF) shl 16)
+                        val h = ((v ushr 12) xor v) and 0xFFF
+                        hashTable[h] = lastHashed
+                    }
+                } else {
+                    while (dstPos < destSize && src < srcEnd) {
+                        if (cwordVal == 1L) {
+                            src += 4
+                            cwordVal = 0x80000000L
+                        }
+                        if (src >= srcEnd) break
+                        dst[dstPos++] = source[src++]
+                        cwordVal = cwordVal ushr 1
+                    }
+                    break
+                }
+            }
+        }
+        return if (dstPos == destSize) dst else dst.copyOf(dstPos)
+    }
+
+    private fun readLeInt32(bytes: ByteArray, offset: Int): Int {
+        return (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+    }
+
+    fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim()
+        val len = clean.length / 2
+        val out = ByteArray(len)
+        for (i in 0 until len) {
+            val hi = Character.digit(clean[i * 2], 16)
+            val lo = Character.digit(clean[i * 2 + 1], 16)
+            if (hi < 0 || lo < 0) throw IllegalArgumentException("Invalid hex string")
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
+    }
+
+    private fun inflateZlib(compressed: ByteArray): ByteArray {
+        val inflater = java.util.zip.Inflater()
+        return try {
+            inflater.setInput(compressed)
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            while (!inflater.finished()) {
+                val count = inflater.inflate(buf)
+                if (count == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                }
+                out.write(buf, 0, count)
+            }
+            out.toByteArray()
+        } finally {
+            inflater.end()
+        }
+    }
+
     fun randomAlphaNum(length: Int): String {
         val chars = CharArray(length)
         for (i in 0 until length) {

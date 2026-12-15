@@ -64,14 +64,23 @@ import java.util.Date
 import java.util.Locale
 
 private val COMMAND_PARAM_KEY = ActionParameters.Key<String>("vacuum_command")
+private val ROOM_ID_PARAM_KEY = ActionParameters.Key<Int>("room_id")
 
 private val PREF_IS_SIGNED_IN = booleanPreferencesKey("is_signed_in")
 private val PREF_STATUS = intPreferencesKey("status")
+private val PREF_FAULT = intPreferencesKey("fault")
 private val PREF_QUANTITY = intPreferencesKey("quantity")
 private val PREF_CHARGE_STATE = intPreferencesKey("charge_state")
+private val PREF_AREA_TENTHS = intPreferencesKey("area_tenths")
+private val PREF_TIME_MIN = intPreferencesKey("time_min")
+private val PREF_STATION_ACT = intPreferencesKey("station_act")
+private val PREF_DUST_ACTION = intPreferencesKey("dust_action")
+private val PREF_LOWEST_WEAR = intPreferencesKey("lowest_wear")
 private val PREF_FEEDBACK = stringPreferencesKey("feedback")
 private val PREF_IS_REFRESHING = booleanPreferencesKey("is_refreshing")
 private val PREF_CONFIG_BADGE = stringPreferencesKey("config_badge")
+private val PREF_MODE_SHORT = stringPreferencesKey("mode_short")
+private val PREF_ROOMS_COMPACT = stringPreferencesKey("rooms_compact") // "id:name|id:name"
 private val PREF_SCHEDULED_AT = longPreferencesKey("scheduled_at")
 private val PREF_TICK = longPreferencesKey("update_tick")
 
@@ -82,7 +91,10 @@ private val NothingTextSecondary = Color(0xAAFFFFFF)
 private val NothingTextMuted = Color(0x66FFFFFF)
 private val NothingSignalRed = Color(0xFFD71921)
 private val NothingRedGlow = Color(0xFFFF3B30)
+private val NothingAmber = Color(0xFFFFB020)
 private val NothingSegmentEmpty = Color(0x28FFFFFF)
+
+private data class WidgetRoomChip(val id: Int, val name: String)
 
 class VacuumGlanceWidget : GlanceAppWidget() {
 
@@ -94,7 +106,10 @@ class VacuumGlanceWidget : GlanceAppWidget() {
         val store = CredentialStore(context)
         val initialSignedIn = store.getSession() != null
         val initialTelemetry = store.getTelemetry()
-        val initialBadge = store.getCleaningConfig().summaryBadge(store.getRooms())
+        val initialRooms = store.getRooms()
+        val initialCfg = store.getCleaningConfig()
+        val initialBadge = initialCfg.summaryBadge(initialRooms)
+        val initialRoomsCompact = encodeRoomsCompact(initialRooms)
 
         provideContent {
             val prefs = currentState<Preferences>()
@@ -103,31 +118,59 @@ class VacuumGlanceWidget : GlanceAppWidget() {
             val validScheduledAt = if (scheduledAt > System.currentTimeMillis()) scheduledAt else 0L
             val telemetry = CachedTelemetry(
                 status = prefs[PREF_STATUS] ?: initialTelemetry.status,
+                fault = prefs[PREF_FAULT] ?: initialTelemetry.fault,
                 quantity = prefs[PREF_QUANTITY] ?: initialTelemetry.quantity,
                 chargeState = prefs[PREF_CHARGE_STATE] ?: initialTelemetry.chargeState,
+                cleaningAreaTenths = prefs[PREF_AREA_TENTHS] ?: initialTelemetry.cleaningAreaTenths,
+                cleaningTimeMinutes = prefs[PREF_TIME_MIN] ?: initialTelemetry.cleaningTimeMinutes,
+                stationAct = prefs[PREF_STATION_ACT] ?: initialTelemetry.stationAct,
+                dustAction = prefs[PREF_DUST_ACTION] ?: initialTelemetry.dustAction,
                 feedbackMessage = prefs[PREF_FEEDBACK] ?: initialTelemetry.feedbackMessage,
                 isRefreshing = prefs[PREF_IS_REFRESHING] ?: initialTelemetry.isRefreshing,
                 scheduledCleanAtMs = validScheduledAt,
             )
             val configBadge = prefs[PREF_CONFIG_BADGE] ?: initialBadge
+            val modeShort = prefs[PREF_MODE_SHORT] ?: initialCfg.mode.shortLabel
+            val lowestWear = prefs[PREF_LOWEST_WEAR] ?: (initialTelemetry.lowestConsumablePercent() ?: -1)
+            val quickRooms = decodeRoomsCompact(prefs[PREF_ROOMS_COMPACT] ?: initialRoomsCompact)
 
             GlanceTheme {
                 NothingAquiloWidget(
                     isSignedIn = isSignedIn,
                     telemetry = telemetry,
                     configBadge = configBadge,
+                    modeShort = modeShort,
+                    lowestWear = lowestWear,
+                    quickRooms = quickRooms,
                 )
             }
         }
     }
 
     companion object {
+        private fun encodeRoomsCompact(rooms: List<com.eta.aquilowidget.data.VacuumRoom>): String =
+            rooms.take(4).joinToString("|") { "${it.id}:${it.name.replace("|", "").replace(":", "").take(10)}" }
+
+        private fun decodeRoomsCompact(raw: String): List<WidgetRoomChip> {
+            if (raw.isBlank()) return emptyList()
+            return raw.split("|").mapNotNull { entry ->
+                val parts = entry.split(":")
+                val rid = parts.getOrNull(0)?.toIntOrNull() ?: return@mapNotNull null
+                val name = parts.getOrNull(1)?.trim().orEmpty()
+                if (name.isEmpty()) null else WidgetRoomChip(rid, name)
+            }
+        }
+
         suspend fun syncAndUpdateAll(context: Context) {
             val appContext = context.applicationContext
             val store = CredentialStore(appContext)
             val isSignedIn = store.getSession() != null
             val telemetry = store.getTelemetry()
-            val configBadge = store.getCleaningConfig().summaryBadge(store.getRooms())
+            val rooms = store.getRooms()
+            val cfg = store.getCleaningConfig()
+            val configBadge = cfg.summaryBadge(rooms)
+            val roomsCompact = encodeRoomsCompact(rooms)
+            val lowestWear = telemetry.lowestConsumablePercent() ?: -1
             val now = System.currentTimeMillis()
 
             val widget = VacuumGlanceWidget()
@@ -138,11 +181,19 @@ class VacuumGlanceWidget : GlanceAppWidget() {
                     prefs.toMutablePreferences().apply {
                         this[PREF_IS_SIGNED_IN] = isSignedIn
                         this[PREF_STATUS] = telemetry.status
+                        this[PREF_FAULT] = telemetry.fault
                         this[PREF_QUANTITY] = telemetry.quantity
                         this[PREF_CHARGE_STATE] = telemetry.chargeState
+                        this[PREF_AREA_TENTHS] = telemetry.cleaningAreaTenths
+                        this[PREF_TIME_MIN] = telemetry.cleaningTimeMinutes
+                        this[PREF_STATION_ACT] = telemetry.stationAct
+                        this[PREF_DUST_ACTION] = telemetry.dustAction
+                        this[PREF_LOWEST_WEAR] = lowestWear
                         this[PREF_FEEDBACK] = telemetry.feedbackMessage
                         this[PREF_IS_REFRESHING] = telemetry.isRefreshing
                         this[PREF_CONFIG_BADGE] = configBadge
+                        this[PREF_MODE_SHORT] = cfg.mode.shortLabel
+                        this[PREF_ROOMS_COMPACT] = roomsCompact
                         this[PREF_SCHEDULED_AT] = telemetry.scheduledCleanAtMs
                         this[PREF_TICK] = now
                     }
@@ -158,19 +209,28 @@ private fun NothingAquiloWidget(
     isSignedIn: Boolean,
     telemetry: CachedTelemetry,
     configBadge: String,
+    modeShort: String,
+    lowestWear: Int,
+    quickRooms: List<WidgetRoomChip>,
 ) {
     val size = LocalSize.current
-    val isExpanded = size.height >= 110.dp
-
-    if (isExpanded) {
-        ExpandedTeslaNothingCard(
+    when {
+        size.height >= 205.dp -> LargeCommandCenterWidget(
+            isSignedIn = isSignedIn,
+            telemetry = telemetry,
+            configBadge = configBadge,
+            modeShort = modeShort,
+            lowestWear = lowestWear,
+            quickRooms = quickRooms,
+            widgetWidth = size.width,
+        )
+        size.height >= 110.dp -> ExpandedTeslaNothingCard(
             isSignedIn = isSignedIn,
             telemetry = telemetry,
             configBadge = configBadge,
             widgetWidth = size.width,
         )
-    } else {
-        CompactNothingBarCard(
+        else -> CompactNothingBarCard(
             isSignedIn = isSignedIn,
             telemetry = telemetry,
             widgetWidth = size.width,
@@ -178,11 +238,6 @@ private fun NothingAquiloWidget(
     }
 }
 
-/**
- * Compact 4x1 Nothing OS / Tesla control bar:
- * Adaptive left primary button switches between CLEAN (when idle/paused) and PAUSE (while cleaning),
- * paired with DOCK on the right — clean, uncluttered, and fits 1 row without cramping.
- */
 @Composable
 private fun CompactNothingBarCard(
     isSignedIn: Boolean,
@@ -199,6 +254,7 @@ private fun CompactNothingBarCard(
         !isSignedIn -> "TAP TO SIGN IN"
         telemetry.isRefreshing -> "SYNCING..."
         telemetry.feedbackMessage.isNotBlank() -> telemetry.feedbackMessage.uppercase()
+        telemetry.hasActionableFault -> telemetry.activeFaultInfo?.title?.uppercase() ?: "ALERT"
         else -> telemetry.statusLabel.uppercase()
     }
     val batteryText = if (telemetry.quantity in 0..100) "${telemetry.quantity}%" else "--%"
@@ -238,7 +294,7 @@ private fun CompactNothingBarCard(
                 Text(
                     text = statusHeadline,
                     style = TextStyle(
-                        color = ColorProvider(NothingWhite),
+                        color = ColorProvider(if (telemetry.hasActionableFault) NothingRedGlow else NothingWhite),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
@@ -253,12 +309,7 @@ private fun CompactNothingBarCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (showSegments) {
-                        SegmentedBatteryGauge(
-                            quantity = telemetry.quantity,
-                            segments = 5,
-                            barWidth = 3.dp,
-                            barHeight = 9.dp,
-                        )
+                        SegmentedBatteryGauge(telemetry.quantity, 5, 3.dp, 9.dp)
                         Spacer(modifier = GlanceModifier.width(5.dp))
                     }
                     if (isCharging && telemetry.quantity in 0..100) {
@@ -284,79 +335,15 @@ private fun CompactNothingBarCard(
                 Spacer(modifier = GlanceModifier.width(7.dp))
             }
 
-            Box(
-                modifier = GlanceModifier
-                    .size(24.dp)
-                    .background(ImageProvider(R.drawable.widget_btn_circle_glass))
-                    .cornerRadius(12.dp)
-                    .clickable(actionRunCallback<RefreshTelemetryAction>()),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    provider = ImageProvider(R.drawable.ic_refresh),
-                    contentDescription = "Refresh status",
-                    colorFilter = ColorFilter.tint(
-                        ColorProvider(if (telemetry.isRefreshing) NothingRedGlow else NothingWhite)
-                    ),
-                    modifier = GlanceModifier.size(13.dp),
-                )
-            }
+            RefreshIconButton(isRefreshing = telemetry.isRefreshing, size = 24.dp, iconSize = 13.dp)
         }
 
         Spacer(modifier = GlanceModifier.height(6.dp))
 
-        // 2-button bar: Primary CLEAN (or RESUME if paused; flips to PAUSE while cleaning) + DOCK
-        Row(
-            modifier = GlanceModifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (isCleaning) {
-                NothingPillButton(
-                    label = "PAUSE",
-                    iconRes = R.drawable.ic_pause,
-                    bgDrawable = R.drawable.widget_btn_signal,
-                    contentColor = NothingWhite,
-                    showRedDot = true,
-                    command = VacuumCommand.PAUSE,
-                    height = 30.dp,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-            } else {
-                val isPaused = telemetry.status == CachedTelemetry.STATUS_PAUSED
-                NothingPillButton(
-                    label = if (isPaused) "RESUME" else "CLEAN",
-                    iconRes = R.drawable.ic_play,
-                    bgDrawable = R.drawable.widget_btn_active,
-                    contentColor = NothingInk,
-                    showRedDot = false,
-                    command = VacuumCommand.CLEAN,
-                    height = 30.dp,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-            }
-
-            Spacer(modifier = GlanceModifier.width(8.dp))
-
-            NothingPillButton(
-                label = "DOCK",
-                iconRes = R.drawable.ic_dock,
-                bgDrawable = R.drawable.widget_btn_glass,
-                contentColor = Color(0xEBFFFFFF),
-                showRedDot = false,
-                command = VacuumCommand.DOCK,
-                height = 30.dp,
-                modifier = GlanceModifier.defaultWeight(),
-            )
-        }
+        PrimaryActionDeckRow(telemetry = telemetry, height = 30.dp)
     }
 }
 
-/**
- * Expanded 4x2+ Nothing OS × Tesla hardware dashboard card:
- * Top hardware bar (with active room/mode badge or schedule time),
- * middle LiDAR vacuum telemetry pod with segmented LED battery gauge,
- * and bottom control deck with PAUSE stacked directly beneath CLEAN, and DOCK beside them.
- */
 @Composable
 private fun ExpandedTeslaNothingCard(
     isSignedIn: Boolean,
@@ -364,29 +351,6 @@ private fun ExpandedTeslaNothingCard(
     configBadge: String,
     widgetWidth: Dp,
 ) {
-    val isLowBattery = telemetry.quantity in 0..20
-    val isCharging = telemetry.chargeState == 1 || telemetry.status == CachedTelemetry.STATUS_DOCKED
-    val isCleaning = telemetry.status == CachedTelemetry.STATUS_CLEANING
-    val isPaused = telemetry.status == CachedTelemetry.STATUS_PAUSED
-    val statusDotColor = resolveStatusDotColor(isSignedIn, telemetry, isLowBattery)
-
-    val statusTitle = when {
-        !isSignedIn -> "OFFLINE"
-        telemetry.isRefreshing -> "SYNCING"
-        else -> telemetry.statusLabel.uppercase()
-    }
-    val subtitle = when {
-        !isSignedIn -> "TAP TO SIGN IN"
-        telemetry.isRefreshing -> "POLLING MQTTS..."
-        telemetry.feedbackMessage.isNotBlank() -> telemetry.feedbackMessage.uppercase()
-        telemetry.scheduledCleanAtMs > 0L -> {
-            val t = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(telemetry.scheduledCleanAtMs))
-            "TIMER $t · $configBadge"
-        }
-        else -> "$configBadge"
-    }
-    val batteryText = if (telemetry.quantity in 0..100) "${telemetry.quantity}%" else "--%"
-
     Column(
         modifier = GlanceModifier
             .fillMaxSize()
@@ -396,198 +360,426 @@ private fun ExpandedTeslaNothingCard(
             .padding(horizontal = 13.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Header bar
+        WidgetHeaderRow(telemetry = telemetry)
+        Spacer(modifier = GlanceModifier.height(6.dp))
+        TelemetryPodBox(
+            isSignedIn = isSignedIn,
+            telemetry = telemetry,
+            configBadge = configBadge,
+            widgetWidth = widgetWidth,
+            modifier = GlanceModifier.fillMaxWidth().defaultWeight(),
+        )
+        Spacer(modifier = GlanceModifier.height(8.dp))
+        PrimaryActionDeckRow(telemetry = telemetry, height = 40.dp)
+    }
+}
+
+/**
+ * Large 4x3 / 4x4 Nothing OS Command Center Widget:
+ * Includes telemetry pod + live area/time, quick mode-cycle / Empty Dust / Wash Mop / Locate bar,
+ * one-tap room chips directly on the home screen, fault/wear indicator, and Clean/Pause + Dock deck.
+ */
+@Composable
+private fun LargeCommandCenterWidget(
+    isSignedIn: Boolean,
+    telemetry: CachedTelemetry,
+    configBadge: String,
+    modeShort: String,
+    lowestWear: Int,
+    quickRooms: List<WidgetRoomChip>,
+    widgetWidth: Dp,
+) {
+    Column(
+        modifier = GlanceModifier
+            .fillMaxSize()
+            .appWidgetBackground()
+            .background(ImageProvider(R.drawable.widget_bg_nothing))
+            .cornerRadius(24.dp)
+            .padding(horizontal = 13.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        WidgetHeaderRow(telemetry = telemetry)
+
+        Spacer(modifier = GlanceModifier.height(7.dp))
+
+        TelemetryPodBox(
+            isSignedIn = isSignedIn,
+            telemetry = telemetry,
+            configBadge = configBadge,
+            widgetWidth = widgetWidth,
+            modifier = GlanceModifier.fillMaxWidth().height(58.dp),
+        )
+
+        Spacer(modifier = GlanceModifier.height(7.dp))
+
+        // Quick Utility Strip: Mode Cycle | Empty Dust | Wash Mop | Locate
         Row(
             modifier = GlanceModifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
+            MiniUtilityChip(
+                label = modeShort,
                 modifier = GlanceModifier
                     .defaultWeight()
-                    .clickable(actionStartActivity<MainActivity>()),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Image(
-                    provider = ImageProvider(R.drawable.ic_nothing_dots),
-                    contentDescription = null,
-                    modifier = GlanceModifier.size(13.dp),
-                )
-                Spacer(modifier = GlanceModifier.width(6.dp))
-                Text(
-                    text = "ETA AQUILO PRO",
-                    style = TextStyle(
-                        color = ColorProvider(NothingTextSecondary),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    maxLines = 1,
-                )
-            }
-
-            Box(
+                    .clickable(actionRunCallback<CycleModeAction>()),
+            )
+            Spacer(modifier = GlanceModifier.width(5.dp))
+            MiniUtilityChip(
+                label = "EMPTY",
                 modifier = GlanceModifier
-                    .size(22.dp)
-                    .background(ImageProvider(R.drawable.widget_btn_circle_glass))
-                    .cornerRadius(11.dp)
-                    .clickable(actionRunCallback<RefreshTelemetryAction>()),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    provider = ImageProvider(R.drawable.ic_refresh),
-                    contentDescription = "Refresh status",
-                    colorFilter = ColorFilter.tint(
-                        ColorProvider(if (telemetry.isRefreshing) NothingRedGlow else NothingWhite)
+                    .defaultWeight()
+                    .clickable(
+                        actionRunCallback<VacuumCommandAction>(
+                            actionParametersOf(COMMAND_PARAM_KEY to VacuumCommand.EMPTY_DUST.name)
+                        )
                     ),
-                    modifier = GlanceModifier.size(12.dp),
-                )
-            }
+            )
+            Spacer(modifier = GlanceModifier.width(5.dp))
+            MiniUtilityChip(
+                label = "WASH",
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .clickable(
+                        actionRunCallback<VacuumCommandAction>(
+                            actionParametersOf(COMMAND_PARAM_KEY to VacuumCommand.WASH_MOP.name)
+                        )
+                    ),
+            )
+            Spacer(modifier = GlanceModifier.width(5.dp))
+            MiniUtilityChip(
+                label = "FIND",
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .clickable(
+                        actionRunCallback<VacuumCommandAction>(
+                            actionParametersOf(COMMAND_PARAM_KEY to VacuumCommand.LOCATE.name)
+                        )
+                    ),
+            )
         }
 
-        Spacer(modifier = GlanceModifier.height(6.dp))
-
-        // Central Tesla/Nothing Telemetry Pod (flexes smoothly to fit 4x2 or taller)
-        Row(
-            modifier = GlanceModifier
-                .fillMaxWidth()
-                .defaultWeight()
-                .background(ImageProvider(R.drawable.widget_pod_glass))
-                .cornerRadius(14.dp)
-                .clickable(actionStartActivity<MainActivity>())
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Image(
-                provider = ImageProvider(R.drawable.ic_aquilo_disc),
-                contentDescription = "Robot Vacuum",
-                modifier = GlanceModifier.size(34.dp),
-            )
-
-            Spacer(modifier = GlanceModifier.width(9.dp))
-
-            Column(
-                modifier = GlanceModifier.defaultWeight(),
+        // One-Tap Room Cleaning Chips (if rooms synced)
+        if (isSignedIn && quickRooms.isNotEmpty()) {
+            Spacer(modifier = GlanceModifier.height(7.dp))
+            Row(
+                modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                quickRooms.take(3).forEachIndexed { idx, room ->
+                    if (idx > 0) Spacer(modifier = GlanceModifier.width(5.dp))
                     Box(
                         modifier = GlanceModifier
-                            .size(6.dp)
-                            .cornerRadius(3.dp)
-                            .background(ColorProvider(statusDotColor)),
-                    ) {}
-                    Spacer(modifier = GlanceModifier.width(5.dp))
-                    Text(
-                        text = statusTitle,
-                        style = TextStyle(
-                            color = ColorProvider(NothingWhite),
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                        ),
-                        maxLines = 1,
-                    )
-                }
-
-                Spacer(modifier = GlanceModifier.height(1.dp))
-
-                Text(
-                    text = subtitle,
-                    style = TextStyle(
-                        color = ColorProvider(
-                            if (telemetry.scheduledCleanAtMs > 0L) NothingRedGlow else NothingTextMuted
-                        ),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Medium,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    maxLines = 1,
-                )
-            }
-
-            if (isSignedIn) {
-                Column(
-                    horizontalAlignment = Alignment.End,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isCharging && telemetry.quantity in 0..100) {
-                            Image(
-                                provider = ImageProvider(R.drawable.ic_bolt),
-                                contentDescription = "Charging",
-                                colorFilter = ColorFilter.tint(ColorProvider(NothingWhite)),
-                                modifier = GlanceModifier.size(11.dp),
+                            .defaultWeight()
+                            .height(28.dp)
+                            .background(ImageProvider(R.drawable.widget_pod_glass))
+                            .cornerRadius(10.dp)
+                            .clickable(
+                                actionRunCallback<CleanRoomAction>(
+                                    actionParametersOf(ROOM_ID_PARAM_KEY to room.id)
+                                )
                             )
-                            Spacer(modifier = GlanceModifier.width(2.dp))
-                        }
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text(
-                            text = batteryText,
+                            text = room.name.uppercase(),
                             style = TextStyle(
-                                color = ColorProvider(if (isLowBattery) NothingRedGlow else NothingWhite),
-                                fontSize = 16.sp,
+                                color = ColorProvider(NothingWhite),
+                                fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace,
                             ),
                             maxLines = 1,
                         )
                     }
-
-                    Spacer(modifier = GlanceModifier.height(3.dp))
-
-                    SegmentedBatteryGauge(
-                        quantity = telemetry.quantity,
-                        segments = if (widgetWidth >= 260.dp) 8 else 5,
-                        barWidth = 4.dp,
-                        barHeight = 5.dp,
-                    )
                 }
             }
         }
 
-        Spacer(modifier = GlanceModifier.height(8.dp))
+        // Alert or Wear Health Mini-Strip
+        val footerText = when {
+            telemetry.hasActionableFault -> "⚠ ${telemetry.activeFaultInfo?.title?.uppercase() ?: "CHECK ROBOT"}"
+            lowestWear in 0..25 -> "MAINTENANCE · CONSUMABLE AT $lowestWear%"
+            else -> null
+        }
+        if (footerText != null) {
+            Spacer(modifier = GlanceModifier.height(6.dp))
+            Text(
+                text = footerText,
+                style = TextStyle(
+                    color = ColorProvider(if (telemetry.hasActionableFault) NothingRedGlow else NothingAmber),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                ),
+                maxLines = 1,
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .clickable(actionStartActivity<MainActivity>()),
+            )
+        }
 
-        // Control Deck: Contextual CLEAN / PAUSE button + DOCK side by side
+        Spacer(modifier = GlanceModifier.defaultWeight())
+        Spacer(modifier = GlanceModifier.height(7.dp))
+
+        PrimaryActionDeckRow(telemetry = telemetry, height = 40.dp)
+    }
+}
+
+@Composable
+private fun WidgetHeaderRow(telemetry: CachedTelemetry) {
+    val areaDur = if (telemetry.cleaningAreaTenths > 0 || telemetry.cleaningTimeMinutes > 0) {
+        String.format(Locale.US, "%.1fm² · %d'", telemetry.cleaningAreaTenths / 100.0, telemetry.cleaningTimeMinutes)
+    } else {
+        ""
+    }
+    Row(
+        modifier = GlanceModifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Row(
-            modifier = GlanceModifier.fillMaxWidth(),
+            modifier = GlanceModifier
+                .defaultWeight()
+                .clickable(actionStartActivity<MainActivity>()),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (isCleaning) {
-                NothingPillButton(
-                    label = "PAUSE",
-                    iconRes = R.drawable.ic_pause,
-                    bgDrawable = R.drawable.widget_btn_signal,
-                    contentColor = NothingWhite,
-                    showRedDot = true,
-                    command = VacuumCommand.PAUSE,
-                    height = 40.dp,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-            } else {
-                NothingPillButton(
-                    label = if (isPaused) "RESUME" else "CLEAN",
-                    iconRes = R.drawable.ic_play,
-                    bgDrawable = R.drawable.widget_btn_active,
-                    contentColor = NothingInk,
-                    showRedDot = false,
-                    command = VacuumCommand.CLEAN,
-                    height = 40.dp,
-                    modifier = GlanceModifier.defaultWeight(),
+            Image(
+                provider = ImageProvider(R.drawable.ic_nothing_dots),
+                contentDescription = null,
+                modifier = GlanceModifier.size(13.dp),
+            )
+            Spacer(modifier = GlanceModifier.width(6.dp))
+            Text(
+                text = "ETA AQUILO PRO",
+                style = TextStyle(
+                    color = ColorProvider(NothingTextSecondary),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                ),
+                maxLines = 1,
+            )
+        }
+        if (areaDur.isNotEmpty()) {
+            Text(
+                text = areaDur,
+                style = TextStyle(
+                    color = ColorProvider(NothingTextMuted),
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                ),
+                maxLines = 1,
+            )
+            Spacer(modifier = GlanceModifier.width(7.dp))
+        }
+        RefreshIconButton(isRefreshing = telemetry.isRefreshing, size = 22.dp, iconSize = 12.dp)
+    }
+}
+
+@Composable
+private fun TelemetryPodBox(
+    isSignedIn: Boolean,
+    telemetry: CachedTelemetry,
+    configBadge: String,
+    widgetWidth: Dp,
+    modifier: GlanceModifier,
+) {
+    val isLowBattery = telemetry.quantity in 0..20
+    val isCharging = telemetry.chargeState == 1 || telemetry.status == CachedTelemetry.STATUS_DOCKED
+    val statusDotColor = resolveStatusDotColor(isSignedIn, telemetry, isLowBattery)
+    val statusTitle = when {
+        !isSignedIn -> "OFFLINE"
+        telemetry.isRefreshing -> "SYNCING"
+        else -> telemetry.statusLabel.uppercase()
+    }
+    val subtitle = when {
+        !isSignedIn -> "TAP TO SIGN IN"
+        telemetry.isRefreshing -> "POLLING MQTTS..."
+        telemetry.feedbackMessage.isNotBlank() -> telemetry.feedbackMessage.uppercase()
+        telemetry.hasActionableFault -> telemetry.activeFaultInfo?.title?.uppercase() ?: "CHECK ROBOT"
+        telemetry.scheduledCleanAtMs > 0L -> {
+            val t = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(telemetry.scheduledCleanAtMs))
+            "TIMER $t · $configBadge"
+        }
+        else -> configBadge
+    }
+    val batteryText = if (telemetry.quantity in 0..100) "${telemetry.quantity}%" else "--%"
+
+    Row(
+        modifier = modifier
+            .background(ImageProvider(R.drawable.widget_pod_glass))
+            .cornerRadius(14.dp)
+            .clickable(actionStartActivity<MainActivity>())
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Image(
+            provider = ImageProvider(R.drawable.ic_aquilo_disc),
+            contentDescription = "Robot Vacuum",
+            modifier = GlanceModifier.size(34.dp),
+        )
+        Spacer(modifier = GlanceModifier.width(9.dp))
+        Column(
+            modifier = GlanceModifier.defaultWeight(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = GlanceModifier
+                        .size(6.dp)
+                        .cornerRadius(3.dp)
+                        .background(ColorProvider(statusDotColor)),
+                ) {}
+                Spacer(modifier = GlanceModifier.width(5.dp))
+                Text(
+                    text = statusTitle,
+                    style = TextStyle(
+                        color = ColorProvider(NothingWhite),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                    maxLines = 1,
                 )
             }
+            Spacer(modifier = GlanceModifier.height(1.dp))
+            Text(
+                text = subtitle,
+                style = TextStyle(
+                    color = ColorProvider(
+                        if (telemetry.scheduledCleanAtMs > 0L || telemetry.hasActionableFault) NothingRedGlow else NothingTextMuted
+                    ),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = FontFamily.Monospace,
+                ),
+                maxLines = 1,
+            )
+        }
+        if (isSignedIn) {
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isCharging && telemetry.quantity in 0..100) {
+                        Image(
+                            provider = ImageProvider(R.drawable.ic_bolt),
+                            contentDescription = "Charging",
+                            colorFilter = ColorFilter.tint(ColorProvider(NothingWhite)),
+                            modifier = GlanceModifier.size(11.dp),
+                        )
+                        Spacer(modifier = GlanceModifier.width(2.dp))
+                    }
+                    Text(
+                        text = batteryText,
+                        style = TextStyle(
+                            color = ColorProvider(if (isLowBattery) NothingRedGlow else NothingWhite),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                        ),
+                        maxLines = 1,
+                    )
+                }
+                Spacer(modifier = GlanceModifier.height(3.dp))
+                SegmentedBatteryGauge(
+                    quantity = telemetry.quantity,
+                    segments = if (widgetWidth >= 260.dp) 8 else 5,
+                    barWidth = 4.dp,
+                    barHeight = 5.dp,
+                )
+            }
+        }
+    }
+}
 
-            Spacer(modifier = GlanceModifier.width(8.dp))
-
+@Composable
+private fun PrimaryActionDeckRow(telemetry: CachedTelemetry, height: Dp) {
+    val isCleaning = telemetry.status == CachedTelemetry.STATUS_CLEANING
+    val isPaused = telemetry.status == CachedTelemetry.STATUS_PAUSED
+    Row(
+        modifier = GlanceModifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (isCleaning) {
             NothingPillButton(
-                label = "DOCK",
-                iconRes = R.drawable.ic_dock,
-                bgDrawable = R.drawable.widget_btn_glass,
+                label = "PAUSE",
+                iconRes = R.drawable.ic_pause,
+                bgDrawable = R.drawable.widget_btn_signal,
                 contentColor = NothingWhite,
+                showRedDot = true,
+                command = VacuumCommand.PAUSE,
+                height = height,
+                modifier = GlanceModifier.defaultWeight(),
+            )
+        } else {
+            NothingPillButton(
+                label = if (isPaused) "RESUME" else "CLEAN",
+                iconRes = R.drawable.ic_play,
+                bgDrawable = R.drawable.widget_btn_active,
+                contentColor = NothingInk,
                 showRedDot = false,
-                command = VacuumCommand.DOCK,
-                height = 40.dp,
+                command = VacuumCommand.CLEAN,
+                height = height,
                 modifier = GlanceModifier.defaultWeight(),
             )
         }
+        Spacer(modifier = GlanceModifier.width(8.dp))
+        NothingPillButton(
+            label = "DOCK",
+            iconRes = R.drawable.ic_dock,
+            bgDrawable = R.drawable.widget_btn_glass,
+            contentColor = Color(0xEBFFFFFF),
+            showRedDot = false,
+            command = VacuumCommand.DOCK,
+            height = height,
+            modifier = GlanceModifier.defaultWeight(),
+        )
+    }
+}
+
+@Composable
+private fun MiniUtilityChip(label: String, modifier: GlanceModifier) {
+    Box(
+        modifier = modifier
+            .height(28.dp)
+            .background(ImageProvider(R.drawable.widget_btn_glass))
+            .cornerRadius(10.dp)
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = TextStyle(
+                color = ColorProvider(NothingWhite),
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+            ),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun RefreshIconButton(isRefreshing: Boolean, size: Dp, iconSize: Dp) {
+    Box(
+        modifier = GlanceModifier
+            .size(size)
+            .background(ImageProvider(R.drawable.widget_btn_circle_glass))
+            .cornerRadius(size / 2)
+            .clickable(actionRunCallback<RefreshTelemetryAction>()),
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            provider = ImageProvider(R.drawable.ic_refresh),
+            contentDescription = "Refresh status",
+            colorFilter = ColorFilter.tint(
+                ColorProvider(if (isRefreshing) NothingRedGlow else NothingWhite)
+            ),
+            modifier = GlanceModifier.size(iconSize),
+        )
     }
 }
 
@@ -662,9 +854,7 @@ private fun SegmentedBatteryGauge(
 
     Row(verticalAlignment = Alignment.CenterVertically) {
         for (i in 0 until segments) {
-            if (i > 0) {
-                Spacer(modifier = GlanceModifier.width(2.dp))
-            }
+            if (i > 0) Spacer(modifier = GlanceModifier.width(2.dp))
             Box(
                 modifier = GlanceModifier
                     .width(barWidth)
@@ -682,8 +872,9 @@ private fun resolveStatusDotColor(
     isLowBattery: Boolean,
 ): Color = when {
     !isSignedIn -> NothingTextMuted
-    isLowBattery -> NothingRedGlow
+    telemetry.hasActionableFault || isLowBattery -> NothingRedGlow
     telemetry.status == CachedTelemetry.STATUS_CLEANING -> NothingSignalRed
+    telemetry.activeStationLabel != null -> NothingAmber
     telemetry.status == CachedTelemetry.STATUS_RETURNING -> NothingWhite
     telemetry.status == CachedTelemetry.STATUS_PAUSED -> Color(0xBBFFFFFF)
     telemetry.status == CachedTelemetry.STATUS_DOCKED -> NothingWhite
@@ -691,26 +882,34 @@ private fun resolveStatusDotColor(
 }
 
 class VacuumCommandAction : ActionCallback {
-    override suspend fun onAction(
-        context: Context,
-        glanceId: GlanceId,
-        parameters: ActionParameters,
-    ) {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val commandName = parameters[COMMAND_PARAM_KEY] ?: return
         val command = runCatching { VacuumCommand.valueOf(commandName) }.getOrNull() ?: return
-
         if (!VacuumCommandService.startCommand(context, command)) {
             VacuumCommandService.executeCommand(context, command)
         }
     }
 }
 
+class CleanRoomAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val roomId = parameters[ROOM_ID_PARAM_KEY] ?: return
+        if (!VacuumCommandService.startCleanRoom(context, roomId)) {
+            VacuumCommandService.executeCleanRoom(context, roomId)
+        }
+    }
+}
+
+class CycleModeAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        if (!VacuumCommandService.startCycleMode(context)) {
+            VacuumCommandService.executeCycleMode(context)
+        }
+    }
+}
+
 class RefreshTelemetryAction : ActionCallback {
-    override suspend fun onAction(
-        context: Context,
-        glanceId: GlanceId,
-        parameters: ActionParameters,
-    ) {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         if (!VacuumCommandService.startRefresh(context)) {
             VacuumCommandService.executeRefresh(context)
         }

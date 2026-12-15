@@ -16,7 +16,9 @@ import com.eta.aquilowidget.R
 import com.eta.aquilowidget.cloud.AquiloCloudClient
 import com.eta.aquilowidget.cloud.VacuumCommand
 import com.eta.aquilowidget.data.CachedTelemetry
+import com.eta.aquilowidget.data.CleanMode
 import com.eta.aquilowidget.data.CredentialStore
+import com.eta.aquilowidget.data.TelemetrySyncHelper
 import com.eta.aquilowidget.widget.VacuumGlanceWidget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -26,12 +28,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Short-lived Foreground Service (`shortService`) invoked from home-screen widget taps.
- *
- * On Android 15+ (and when Data Saver / Battery Saver are active), background BroadcastReceivers
- * have network & DNS blocked by ConnectivityManager (`UnknownHostException`). Running the
- * brief 1-5s MQTTS command/refresh inside a `shortService` grants foreground network access
- * for the duration of the user-initiated tap and immediately stops itself on completion.
+ * Short-lived Foreground Service (`shortService`) invoked from home-screen widget taps and
+ * the Android Quick Settings tile so commands succeed even under Android 15+ background restrictions.
  */
 class VacuumCommandService : Service() {
 
@@ -43,6 +41,8 @@ class VacuumCommandService : Service() {
         val action = intent?.action.orEmpty()
         val label = when (action) {
             ACTION_REFRESH -> "Refreshing vacuum status..."
+            ACTION_CLEAN_ROOM -> "Starting room clean..."
+            ACTION_CYCLE_MODE -> "Updating cleaning mode..."
             ACTION_COMMAND -> {
                 val cmd = intent?.getStringExtra(EXTRA_COMMAND) ?: "command"
                 "Sending $cmd to ETA Aquilo PRO..."
@@ -61,6 +61,15 @@ class VacuumCommandService : Service() {
                         if (command != null) {
                             executeCommand(applicationContext, command)
                         }
+                    }
+                    ACTION_CLEAN_ROOM -> {
+                        val roomId = intent?.getIntExtra(EXTRA_ROOM_ID, -1) ?: -1
+                        if (roomId >= 0) {
+                            executeCleanRoom(applicationContext, roomId)
+                        }
+                    }
+                    ACTION_CYCLE_MODE -> {
+                        executeCycleMode(applicationContext)
                     }
                     ACTION_REFRESH -> {
                         executeRefresh(applicationContext)
@@ -129,32 +138,48 @@ class VacuumCommandService : Service() {
         private const val NOTIFICATION_ID = 4101
 
         const val ACTION_COMMAND = "com.eta.aquilowidget.action.SEND_COMMAND"
+        const val ACTION_CLEAN_ROOM = "com.eta.aquilowidget.action.CLEAN_ROOM"
+        const val ACTION_CYCLE_MODE = "com.eta.aquilowidget.action.CYCLE_MODE"
         const val ACTION_REFRESH = "com.eta.aquilowidget.action.REFRESH_TELEMETRY"
         const val EXTRA_COMMAND = "extra_command"
+        const val EXTRA_ROOM_ID = "extra_room_id"
 
         fun startCommand(context: Context, command: VacuumCommand): Boolean {
             val intent = Intent(context, VacuumCommandService::class.java).apply {
                 action = ACTION_COMMAND
                 putExtra(EXTRA_COMMAND, command.name)
             }
-            return try {
-                ContextCompat.startForegroundService(context, intent)
-                true
-            } catch (e: Exception) {
-                Log.w(TAG, "Could not start foreground service for $command; falling back inline", e)
-                false
+            return tryStart(context, intent, "command $command")
+        }
+
+        fun startCleanRoom(context: Context, roomId: Int): Boolean {
+            val intent = Intent(context, VacuumCommandService::class.java).apply {
+                action = ACTION_CLEAN_ROOM
+                putExtra(EXTRA_ROOM_ID, roomId)
             }
+            return tryStart(context, intent, "cleanRoom $roomId")
+        }
+
+        fun startCycleMode(context: Context): Boolean {
+            val intent = Intent(context, VacuumCommandService::class.java).apply {
+                action = ACTION_CYCLE_MODE
+            }
+            return tryStart(context, intent, "cycleMode")
         }
 
         fun startRefresh(context: Context): Boolean {
             val intent = Intent(context, VacuumCommandService::class.java).apply {
                 action = ACTION_REFRESH
             }
+            return tryStart(context, intent, "refresh")
+        }
+
+        private fun tryStart(context: Context, intent: Intent, label: String): Boolean {
             return try {
                 ContextCompat.startForegroundService(context, intent)
                 true
             } catch (e: Exception) {
-                Log.w(TAG, "Could not start foreground service for refresh; falling back inline", e)
+                Log.w(TAG, "Could not start foreground service for $label; falling back inline", e)
                 false
             }
         }
@@ -176,13 +201,30 @@ class VacuumCommandService : Service() {
                 AquiloCloudClient().sendCommand(session, command, config = config)
                 val optimisticStatus = when (command) {
                     VacuumCommand.CLEAN -> CachedTelemetry.STATUS_CLEANING
-                    VacuumCommand.PAUSE -> CachedTelemetry.STATUS_PAUSED
+                    VacuumCommand.PAUSE, VacuumCommand.STOP, VacuumCommand.CANCEL_DOCK -> CachedTelemetry.STATUS_PAUSED
                     VacuumCommand.DOCK -> CachedTelemetry.STATUS_RETURNING
-                    VacuumCommand.LOCATE -> null
+                    VacuumCommand.WASH_MOP -> CachedTelemetry.STATUS_WASHING
+                    VacuumCommand.DRY_MOP -> CachedTelemetry.STATUS_DRYING
+                    else -> null
+                }
+                val feedback = when (command) {
+                    VacuumCommand.LOCATE -> "Pinged"
+                    VacuumCommand.EMPTY_DUST -> "Emptying"
+                    VacuumCommand.WASH_MOP -> "Washing"
+                    VacuumCommand.DRY_MOP -> "Drying"
+                    VacuumCommand.STOP_STATION -> "Stopped"
+                    else -> ""
                 }
                 store.updateTelemetry(
                     status = optimisticStatus,
-                    feedbackMessage = if (command == VacuumCommand.LOCATE) "Pinged" else "",
+                    dustAction = if (command == VacuumCommand.EMPTY_DUST) 2 else null,
+                    stationAct = when (command) {
+                        VacuumCommand.WASH_MOP -> 1
+                        VacuumCommand.DRY_MOP -> 2
+                        VacuumCommand.STOP_STATION -> 0
+                        else -> null
+                    },
+                    feedbackMessage = feedback,
                     lastErrorDetail = "",
                     touchTimestamp = true,
                 )
@@ -199,6 +241,56 @@ class VacuumCommandService : Service() {
             }
         }
 
+        suspend fun executeCleanRoom(context: Context, roomId: Int) {
+            val store = CredentialStore(context)
+            val session = store.getSession() ?: return
+            val rooms = store.getRooms()
+            val roomName = rooms.firstOrNull { it.id == roomId }?.name ?: "Room"
+
+            store.updateTelemetry(feedbackMessage = "Cleaning $roomName...", lastErrorDetail = "")
+            VacuumGlanceWidget.syncAndUpdateAll(context)
+
+            try {
+                val cfg = store.getCleaningConfig().copy(selectedRoomIds = listOf(roomId))
+                store.saveCleaningConfig(cfg)
+                AquiloCloudClient().sendCommand(session, VacuumCommand.CLEAN, config = cfg)
+                store.updateTelemetry(
+                    status = CachedTelemetry.STATUS_CLEANING,
+                    feedbackMessage = "",
+                    lastErrorDetail = "",
+                    touchTimestamp = true,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Room clean $roomId failed", e)
+                store.updateTelemetry(
+                    feedbackMessage = "Failed",
+                    lastErrorDetail = e.message ?: e.javaClass.simpleName,
+                )
+            } finally {
+                VacuumGlanceWidget.syncAndUpdateAll(context)
+            }
+        }
+
+        suspend fun executeCycleMode(context: Context) {
+            val store = CredentialStore(context)
+            val cfg = store.getCleaningConfig()
+            val all = CleanMode.entries
+            val nextMode = all[(all.indexOf(cfg.mode) + 1) % all.size]
+            val updated = cfg.copy(mode = nextMode)
+            store.saveCleaningConfig(updated)
+            store.updateTelemetry(feedbackMessage = nextMode.shortLabel)
+            VacuumGlanceWidget.syncAndUpdateAll(context)
+
+            val session = store.getSession() ?: return
+            runCatching {
+                AquiloCloudClient().setPreferenceMode(session, nextMode == CleanMode.ROOM_PREFS)
+            }
+            store.updateTelemetry(feedbackMessage = "")
+            VacuumGlanceWidget.syncAndUpdateAll(context)
+        }
+
         suspend fun executeRefresh(context: Context) {
             val store = CredentialStore(context)
             val session = store.getSession()
@@ -212,25 +304,18 @@ class VacuumCommandService : Service() {
             VacuumGlanceWidget.syncAndUpdateAll(context)
 
             try {
-                val snapshot = AquiloCloudClient().fetchTelemetry(
+                val client = AquiloCloudClient()
+                val snapshot = client.fetchTelemetry(
                     session = session,
                     timeoutMs = AquiloCloudClient.DEFAULT_TELEMETRY_TIMEOUT_MS,
+                    includeExtended = true,
                 )
-                store.updateTelemetry(
-                    status = snapshot.status,
-                    quantity = snapshot.quantity,
-                    chargeState = snapshot.chargeState,
-                    currentMapId = snapshot.currentMapId,
-                    cleaningAreaTenths = snapshot.cleaningAreaTenths,
-                    cleaningTimeMinutes = snapshot.cleaningTimeMinutes,
-                    wind = snapshot.wind,
-                    water = snapshot.water,
-                    tankState = snapshot.tankState,
-                    clothState = snapshot.clothState,
+                TelemetrySyncHelper.applySnapshot(
+                    store = store,
+                    snap = snapshot,
                     feedbackMessage = if (snapshot.receivedAny) "" else "No reply",
                     isRefreshing = false,
                     lastErrorDetail = "",
-                    touchTimestamp = snapshot.receivedAny,
                 )
             } catch (e: CancellationException) {
                 throw e
