@@ -859,8 +859,15 @@ private fun AquiloControlApp() {
                             } else {
                                 setToast("Downloading ${release.tagName}...")
                                 val apkFile = updater.downloadApk(context, release)
-                                setToast("Opening installer for ${release.tagName}...")
-                                updater.installApk(context, apkFile)
+                                if (!updater.hasMatchingSignature(context, apkFile)) {
+                                    setToast(
+                                        "Signing key differs from installed build. Uninstall once and install ${release.tagName} from GitHub — future updates will install in-place.",
+                                        true,
+                                    )
+                                } else {
+                                    setToast("Opening installer for ${release.tagName}...")
+                                    updater.installApk(context, apkFile)
+                                }
                             }
                         } catch (e: Exception) {
                             setToast(e.message ?: "App update check failed.", true)

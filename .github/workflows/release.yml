@@ -22,14 +22,25 @@ jobs:
           java-version: "21"
           distribution: "temurin"
 
-      - name: Restore consistent debug keystore
+      - name: Restore & verify consistent signing keystore
         env:
           DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
         run: |
-          if [ -n "$DEBUG_KEYSTORE_B64" ]; then
-            mkdir -p ~/.android
-            echo "$DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          if [ -z "$DEBUG_KEYSTORE_B64" ]; then
+            echo "::error::DEBUG_KEYSTORE_B64 secret is missing! Refusing to build with an ephemeral random key."
+            exit 1
           fi
+          KS_PATH="${{ github.workspace }}/ci-debug.keystore"
+          printf '%s' "$DEBUG_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
+          EXPECTED_SHA256=$(keytool -list -v -keystore "$KS_PATH" -storepass android -alias androiddebugkey \
+            | awk '/SHA256:/ {gsub(/:/, "", $2); print tolower($2); exit}')
+          if [ -z "$EXPECTED_SHA256" ]; then
+            echo "::error::Decoded keystore is invalid or missing alias androiddebugkey."
+            exit 1
+          fi
+          echo "EXPECTED_CERT_SHA256=$EXPECTED_SHA256" >> "$GITHUB_ENV"
+          echo "DEBUG_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          echo "Restored persistent keystore (SHA-256: $EXPECTED_SHA256)"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -39,6 +50,30 @@ jobs:
 
       - name: Run unit tests & build APK
         run: ./gradlew testDebugUnitTest assembleDebug
+
+      - name: Verify APK signing fingerprint matches persistent keystore
+        run: |
+          set -eo pipefail
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)
+          echo "Using apksigner: $APKSIGNER"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in Android SDK build-tools."
+            exit 1
+          fi
+          VERIFY_OUT=$("$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk 2>&1 || true)
+          echo "$VERIFY_OUT"
+          ACTUAL_SHA256=$(printf '%s\n' "$VERIFY_OUT" | awk '/SHA-256 digest:/ {print tolower($NF); exit}')
+          echo "Expected SHA-256: $EXPECTED_CERT_SHA256"
+          echo "Actual   SHA-256: $ACTUAL_SHA256"
+          if [ -z "$ACTUAL_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::APK was NOT signed with the persistent keystore! Aborting release."
+            exit 1
+          fi
+          echo "APK signature verified successfully."
+
+      - name: Clean temporary keystore file
+        if: always()
+        run: rm -f "${{ github.workspace }}/ci-debug.keystore"
 
       - name: Create GitHub Release with APK
         if: startsWith(github.ref, 'refs/tags/v')

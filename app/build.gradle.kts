@@ -12,13 +12,32 @@ android {
         applicationId = "com.eta.aquilowidget"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "2.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val envKeystore = System.getenv("DEBUG_KEYSTORE_PATH")?.trim()
+            if (!envKeystore.isNullOrEmpty()) {
+                val ksFile = file(envKeystore)
+                require(ksFile.exists() && ksFile.length() > 0L) {
+                    "DEBUG_KEYSTORE_PATH is set but missing or empty: $envKeystore"
+                }
+                storeFile = ksFile
+                storePassword = System.getenv("DEBUG_KEYSTORE_PASSWORD") ?: "android"
+                keyAlias = System.getenv("DEBUG_KEY_ALIAS") ?: "androiddebugkey"
+                keyPassword = System.getenv("DEBUG_KEY_PASSWORD") ?: "android"
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

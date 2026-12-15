@@ -103,6 +103,45 @@ class GitHubUpdater(
             outFile
         }
 
+    fun hasMatchingSignature(context: Context, apkFile: File): Boolean {
+        return runCatching {
+            val pm = context.packageManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val installedInfo = pm.getPackageInfo(
+                    context.packageName,
+                    android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES,
+                )
+                val archiveInfo = pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES,
+                ) ?: return true
+                val installedSigs = installedInfo.signingInfo?.apkContentsSigners
+                    ?.map { it.toCharsString() }?.toSet().orEmpty()
+                val archiveSigs = archiveInfo.signingInfo?.apkContentsSigners
+                    ?.map { it.toCharsString() }?.toSet().orEmpty()
+                if (installedSigs.isEmpty() || archiveSigs.isEmpty()) true
+                else installedSigs.intersect(archiveSigs).isNotEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                val installedInfo = pm.getPackageInfo(
+                    context.packageName,
+                    android.content.pm.PackageManager.GET_SIGNATURES,
+                )
+                @Suppress("DEPRECATION")
+                val archiveInfo = pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    android.content.pm.PackageManager.GET_SIGNATURES,
+                ) ?: return true
+                @Suppress("DEPRECATION")
+                val installedSigs = installedInfo.signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+                @Suppress("DEPRECATION")
+                val archiveSigs = archiveInfo.signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+                if (installedSigs.isEmpty() || archiveSigs.isEmpty()) true
+                else installedSigs.intersect(archiveSigs).isNotEmpty()
+            }
+        }.getOrDefault(true)
+    }
+
     fun installApk(context: Context, apkFile: File) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
